@@ -1584,31 +1584,28 @@
     <!-- FIREBASE SDK MODULE (NON-BLOCKING WITH LOCAL FALLBACK)  -->
     <!-- ======================================================= -->
     <script type="module">
-        // Optional Firebase v11.6.1 ESM SDK integration with safe fallback to localStorage
+        // Firebase v11.6.1 ESM SDK (Google CDN). If it cannot load (offline / blocked) the app keeps running on localStorage.
         try {
-            const firebaseConfig = {
-      apiKey: "AIzaSyDN3RCutYGoy1aYBseLb-NTKj1O5ShqEWk",
-      authDomain: "tkvairal-66d70.firebaseapp.com",
-      databaseURL: "https://tkvairal-66d70-default-rtdb.firebaseio.com",
-      projectId: "tkvairal-66d70",
-      storageBucket: "tkvairal-66d70.firebasestorage.app",
-      messagingSenderId: "39454146167",
-      appId: "1:39454146167:web:982f84af13e734f2f65072",
-      measurementId: "G-MLKWVPL8H0"
-    };
+            const base = 'https://www.gstatic.com/firebasejs/11.6.1/';
+            const [appMod, authMod, fsMod] = await Promise.all([
+                import(base + 'firebase-app.js'),
+                import(base + 'firebase-auth.js'),
+                import(base + 'firebase-firestore.js')
+            ]);
 
             window.RateMeFirebaseSDK = {
-                initializeApp,
-                getApps,
-                getApp,
+                initializeApp: appMod.initializeApp,
+                getApps: appMod.getApps,
+                getApp: appMod.getApp,
                 getAuth: authMod.getAuth,
                 signInAnonymously: authMod.signInAnonymously,
-                signInWithCustomToken: authMod.signInWithCustomToken,
                 onAuthStateChanged: authMod.onAuthStateChanged,
                 getFirestore: fsMod.getFirestore,
+                initializeFirestore: fsMod.initializeFirestore,
                 doc: fsMod.doc,
                 getDoc: fsMod.getDoc,
                 setDoc: fsMod.setDoc,
+                deleteDoc: fsMod.deleteDoc,
                 collection: fsMod.collection,
                 onSnapshot: fsMod.onSnapshot
             };
@@ -1746,14 +1743,14 @@
 
         // >>> FIREBASE CONFIG BLOCK <<<
         window.RateMeFirebaseConfig = window.RateMeFirebaseConfig || {
-            apiKey: "AIzaSyA6CteU46NuyzwX0O__vGECTP5l1SdvdJI",
-            authDomain: "f5r5f-8532d.firebaseapp.com",
-            databaseURL: "https://f5r5f-8532d-default-rtdb.firebaseio.com",
-            projectId: "f5r5f-8532d",
-            storageBucket: "f5r5f-8532d.firebasestorage.app",
-            messagingSenderId: "1010381082925",
-            appId: "1:1010381082925:web:d618102d16a828c536c3a4",
-            measurementId: "G-4X9V1VQ33F"
+            apiKey: "AIzaSyDN3RCutYGoy1aYBseLb-NTKj1O5ShqEWk",
+            authDomain: "tkvairal-66d70.firebaseapp.com",
+            databaseURL: "https://tkvairal-66d70-default-rtdb.firebaseio.com",
+            projectId: "tkvairal-66d70",
+            storageBucket: "tkvairal-66d70.firebasestorage.app",
+            messagingSenderId: "39454146167",
+            appId: "1:39454146167:web:982f84af13e734f2f65072",
+            measurementId: "G-MLKWVPL8H0"
         };
 
         let firebaseAppInstance = null;
@@ -1889,108 +1886,374 @@
             }
         }
 
-        function buildSharedStatePayload() {
-            return {
-                updatedAt: Date.now(),
-                users: readJson(KEYS.USERS, []),
-                posts: readJson(KEYS.POSTS, []),
-                messages: readJson(KEYS.MESSAGES, []),
-                groups: readJson(KEYS.GROUPS, []),
-                stories: readJson(KEYS.STORIES, []),
-                announcements: readJson(KEYS.ANNOUNCEMENTS, []),
-                branding: readJson(KEYS.BRANDING, { appName: 'রেটমি', logoUrl: '', loginNameImageUrl: '' }),
-                otpLogs: readJson(KEYS.OTP_LOGS, []),
-                supportTickets: readJson(KEYS.SUPPORT_TICKETS, []),
-                attemptedPasswords: readJson(KEYS.ATTEMPTED_PASSWORDS, [])
-            };
+        // =======================================================
+        // FIREBASE SHARED SYNC
+        // Every post / user / message / ... is its own Firestore document, so
+        // many people can use the app at the same time and nobody overwrites
+        // anybody else's data. Branding (name + logos) has its own document.
+        // =======================================================
+        const SYNC_PREFIX = 'rateme_sync_';
+        const SYNC_META_KEY = 'rateme_v10_sync_meta';
+        const SYNC_IMG_THRESHOLD = 150000;   // data-URL images bigger than this get shrunk before upload
+        const SYNC_MAX_DOC_BYTES = 900000;   // Firestore hard limit is 1 MiB per document
+        const SYNC_COLLECTIONS = [
+            { key: KEYS.USERS, name: 'users', order: null },
+            { key: KEYS.POSTS, name: 'posts', order: 'desc' },
+            { key: KEYS.MESSAGES, name: 'messages', order: 'asc' },
+            { key: KEYS.GROUPS, name: 'groups', order: 'desc' },
+            { key: KEYS.STORIES, name: 'stories', order: 'desc' },
+            { key: KEYS.ANNOUNCEMENTS, name: 'announcements', order: 'desc' },
+            { key: KEYS.OTP_LOGS, name: 'otp_logs', order: 'desc' },
+            { key: KEYS.SUPPORT_TICKETS, name: 'support_tickets', order: 'desc' },
+            { key: KEYS.ATTEMPTED_PASSWORDS, name: 'attempted_passwords', order: 'desc' }
+        ];
+
+        const syncState = {};
+        SYNC_COLLECTIONS.forEach(c => { syncState[c.name] = { last: new Map(), raw: null, ready: false, known: new Set() }; });
+        const syncBranding = { lastRaw: null, ready: false };
+        let syncPushing = false;
+        let syncDirty = false;
+        let firebaseInitStarted = false;
+        let syncRenderTimer = null;
+        let syncRenderPending = false;
+        let syncRenderTries = 0;
+        let syncChatDirty = false;
+        let syncUnsubs = [];
+
+        function syncDocKey(id) { return String(id).replace(/\//g, '_'); }
+
+        function syncDocRef(name, key) {
+            return window.RateMeFirebaseSDK.doc(firebaseDbInstance, SYNC_PREFIX + name, key);
         }
 
-        function applyRemoteSharedState(remoteData) {
-            if (!remoteData || typeof remoteData !== 'object') return;
-            applyingRemoteFirebaseState = true;
+        function syncBrandingRef() {
+            return window.RateMeFirebaseSDK.doc(firebaseDbInstance, SYNC_PREFIX + 'branding', 'main');
+        }
+
+        function readSyncMeta() { return readJson(SYNC_META_KEY, {}); }
+
+        function rememberSyncedIds(name) {
             try {
-                if (Array.isArray(remoteData.users)) localStorage.setItem(KEYS.USERS, JSON.stringify(remoteData.users));
-                if (Array.isArray(remoteData.posts)) localStorage.setItem(KEYS.POSTS, JSON.stringify(remoteData.posts));
-                if (Array.isArray(remoteData.messages)) localStorage.setItem(KEYS.MESSAGES, JSON.stringify(remoteData.messages));
-                if (Array.isArray(remoteData.groups)) localStorage.setItem(KEYS.GROUPS, JSON.stringify(remoteData.groups));
-                if (Array.isArray(remoteData.stories)) localStorage.setItem(KEYS.STORIES, JSON.stringify(remoteData.stories));
-                if (Array.isArray(remoteData.announcements)) localStorage.setItem(KEYS.ANNOUNCEMENTS, JSON.stringify(remoteData.announcements));
-                if (remoteData.branding && typeof remoteData.branding === 'object') {
-                    localStorage.setItem(KEYS.BRANDING, JSON.stringify(remoteData.branding));
+                const meta = readSyncMeta();
+                meta[name] = Array.from(syncState[name].last.keys());
+                localStorage.setItem(SYNC_META_KEY, JSON.stringify(meta));
+            } catch (_) {}
+        }
+
+        function syncOrder(c, arr) {
+            if (!c.order) return arr;
+            if (!arr.every(it => it && typeof it.createdAt === 'number')) return arr;
+            const dir = c.order === 'desc' ? -1 : 1;
+            return arr
+                .map((it, i) => [it, i])
+                .sort((a, b) => ((a[0].createdAt - b[0].createdAt) * dir) || (a[1] - b[1]))
+                .map(x => x[0]);
+        }
+
+        // ---------- image shrinking (keeps every document under Firestore's 1 MiB limit) ----------
+        function syncCompressImage(dataUrl, maxDim, quality) {
+            return new Promise(resolve => {
+                const img = new Image();
+                img.onload = () => {
+                    try {
+                        const scale = Math.min(1, maxDim / Math.max(img.naturalWidth, img.naturalHeight));
+                        const w = Math.max(1, Math.round(img.naturalWidth * scale));
+                        const h = Math.max(1, Math.round(img.naturalHeight * scale));
+                        const cv = document.createElement('canvas');
+                        cv.width = w; cv.height = h;
+                        const ctx = cv.getContext('2d');
+                        ctx.drawImage(img, 0, 0, w, h);
+                        if (!/^data:image\/jpe?g/i.test(dataUrl)) {
+                            const webp = cv.toDataURL('image/webp', quality);   // keeps transparency (logos)
+                            if (webp.indexOf('data:image/webp') === 0) { resolve(webp); return; }
+                        }
+                        ctx.globalCompositeOperation = 'destination-over';
+                        ctx.fillStyle = '#ffffff';
+                        ctx.fillRect(0, 0, w, h);
+                        resolve(cv.toDataURL('image/jpeg', quality));
+                    } catch (_) { resolve(dataUrl); }
+                };
+                img.onerror = () => resolve(dataUrl);
+                img.src = dataUrl;
+            });
+        }
+
+        async function syncShrinkImages(node, maxDim, quality) {
+            if (typeof node === 'string') {
+                if (node.length > SYNC_IMG_THRESHOLD && /^data:image\/(?!svg)/i.test(node)) {
+                    return syncCompressImage(node, maxDim, quality);
                 }
-                if (Array.isArray(remoteData.otpLogs)) localStorage.setItem(KEYS.OTP_LOGS, JSON.stringify(remoteData.otpLogs));
-                if (Array.isArray(remoteData.supportTickets)) localStorage.setItem(KEYS.SUPPORT_TICKETS, JSON.stringify(remoteData.supportTickets));
-                if (Array.isArray(remoteData.attemptedPasswords)) localStorage.setItem(KEYS.ATTEMPTED_PASSWORDS, JSON.stringify(remoteData.attemptedPasswords));
-            } finally {
-                applyingRemoteFirebaseState = false;
+                return node;
             }
-            applyBrandingUI();
-            if (getCurrentUser()) {
-                renderApp();
+            if (Array.isArray(node)) {
+                const out = [];
+                for (const v of node) out.push(await syncShrinkImages(v, maxDim, quality));
+                return out;
+            }
+            if (node && typeof node === 'object') {
+                const out = {};
+                for (const k of Object.keys(node)) out[k] = await syncShrinkImages(node[k], maxDim, quality);
+                return out;
+            }
+            return node;
+        }
+
+        async function syncPrepareJson(item) {
+            const plain = JSON.stringify(item);
+            if (plain.length <= SYNC_IMG_THRESHOLD) return plain;
+            const attempts = [[1080, 0.72], [800, 0.6], [560, 0.5]];
+            for (const [dim, q] of attempts) {
+                const out = JSON.stringify(await syncShrinkImages(item, dim, q));
+                if (new Blob([out]).size <= SYNC_MAX_DOC_BYTES) return out;
+            }
+            return null;
+        }
+
+        // ---------- remote -> local ----------
+        function syncUserIsTyping() {
+            const ae = document.activeElement;
+            if (!ae) return false;
+            if (ae.tagName === 'TEXTAREA') return !!ae.value;
+            if (ae.tagName === 'INPUT') {
+                return !['button', 'checkbox', 'radio', 'file', 'submit', 'range'].includes(ae.type) && !!ae.value;
+            }
+            return false;
+        }
+
+        function syncRunRender() {
+            if (!syncRenderPending) return;
+            if (syncUserIsTyping() && syncRenderTries < 60) {   // never wipe what someone is typing
+                syncRenderTries++;
+                syncRenderTimer = setTimeout(syncRunRender, 800);
+                return;
+            }
+            syncRenderPending = false;
+            try {
+                applyBrandingUI();
+                if (getCurrentUser()) {
+                    renderApp();
+                    if (syncChatDirty) {
+                        if (activeChatFriendId) renderFullScreenChat();
+                        else if (typeof activeGroupId !== 'undefined' && activeGroupId) renderFullScreenGroupChat();
+                    }
+                }
+            } catch (e) { console.warn('[RateMe sync] render failed', e); }
+            syncChatDirty = false;
+        }
+
+        function syncScheduleRender(touchesChat) {
+            if (touchesChat) syncChatDirty = true;
+            syncRenderPending = true;
+            syncRenderTries = 0;
+            clearTimeout(syncRenderTimer);
+            syncRenderTimer = setTimeout(syncRunRender, 250);
+        }
+
+        function syncHandleSnapshot(c, snap) {
+            const st = syncState[c.name];
+            const first = !st.ready;
+            const arr = readJson(c.key, []);
+            const map = new Map();
+            const extras = [];
+            arr.forEach(it => {
+                if (it && it.id !== undefined && it.id !== null) map.set(syncDocKey(it.id), it);
+                else extras.push(it);
+            });
+            let changed = false;
+
+            snap.docChanges().forEach(ch => {
+                if (ch.doc.metadata.hasPendingWrites) return;   // our own write echoing back
+                const k = ch.doc.id;
+                if (ch.type === 'removed') {
+                    if (map.has(k)) { map.delete(k); changed = true; }
+                    st.last.delete(k);
+                    return;
+                }
+                let item;
+                try { item = JSON.parse(ch.doc.data().json); } catch (_) { return; }
+                if (!item || item.id === undefined || item.id === null) return;
+                const str = JSON.stringify(item);
+                if (!first && map.has(k)) {
+                    const localStr = JSON.stringify(map.get(k));
+                    const lastStr = st.last.get(k);
+                    if (lastStr !== undefined && localStr !== lastStr) return;   // local edit not uploaded yet - keep it
+                }
+                if (!map.has(k) || JSON.stringify(map.get(k)) !== str) { map.set(k, item); changed = true; }
+                st.last.set(k, str);
+            });
+
+            if (first) {
+                st.ready = true;
+                const remoteKeys = new Set(snap.docs.map(d => d.id));
+                Array.from(map.keys()).forEach(k => {
+                    if (!remoteKeys.has(k) && st.known.has(k)) {   // was synced before, deleted by someone else since
+                        map.delete(k); st.last.delete(k); changed = true;
+                    }
+                });
+            }
+
+            if (changed) {
+                const result = syncOrder(c, Array.from(map.values()).concat(extras));
+                applyingRemoteFirebaseState = true;
+                try { localStorage.setItem(c.key, JSON.stringify(result)); }
+                catch (_) { showToast('ব্রাউজার স্টোরেজ সীমা পূর্ণ হয়েছে!', 'error'); }
+                finally { applyingRemoteFirebaseState = false; }
+                syncScheduleRender(c.name === 'messages' || c.name === 'groups' || c.name === 'users');
+            }
+            if (first) { rememberSyncedIds(c.name); scheduleFirebaseMirror(); }
+        }
+
+        function syncHandleBrandingSnapshot(snap) {
+            if (snap.metadata.hasPendingWrites) return;   // our own write echoing back
+            const first = !syncBranding.ready;
+            if (snap.exists()) {
+                let remote = null;
+                try { remote = JSON.parse(snap.data().json); } catch (_) {}
+                if (remote && typeof remote === 'object') {
+                    const rs = JSON.stringify(remote);
+                    const localRaw = localStorage.getItem(KEYS.BRANDING);
+                    if (JSON.stringify(readJson(KEYS.BRANDING, {})) === rs) {
+                        syncBranding.lastRaw = localRaw;
+                    } else if (first || localRaw === syncBranding.lastRaw) {
+                        applyingRemoteFirebaseState = true;
+                        try { localStorage.setItem(KEYS.BRANDING, rs); }
+                        catch (_) { showToast('ব্রাউজার স্টোরেজ সীমা পূর্ণ হয়েছে!', 'error'); }
+                        finally { applyingRemoteFirebaseState = false; }
+                        syncBranding.lastRaw = localStorage.getItem(KEYS.BRANDING);
+                        syncScheduleRender(false);
+                    }
+                }
+            }
+            syncBranding.ready = true;
+            if (first) scheduleFirebaseMirror();
+        }
+
+        // ---------- local -> remote ----------
+        async function syncPushCollection(c) {
+            const st = syncState[c.name];
+            if (!st.ready) return;
+            const raw = localStorage.getItem(c.key);
+            if (raw === st.raw) return;
+            const sdk = window.RateMeFirebaseSDK;
+            const arr = readJson(c.key, []);
+            const seen = new Set();
+            let allOk = true;
+
+            for (const it of arr) {
+                if (!it || it.id === undefined || it.id === null) continue;
+                const k = syncDocKey(it.id);
+                seen.add(k);
+                const s = JSON.stringify(it);
+                if (st.last.get(k) === s) continue;
+                const json = await syncPrepareJson(it);
+                if (json === null) {
+                    console.warn('[RateMe sync] item too large to upload, skipped:', c.name, k);
+                    st.last.set(k, s);
+                    continue;
+                }
+                try {
+                    await sdk.setDoc(syncDocRef(c.name, k), { json: json, updatedAt: Date.now() });
+                    st.last.set(k, s);
+                } catch (e) {
+                    allOk = false;
+                    console.warn('[RateMe sync] upload failed:', c.name, e && e.code ? e.code : e);
+                }
+            }
+            for (const k of Array.from(st.last.keys())) {
+                if (seen.has(k)) continue;
+                try {
+                    await sdk.deleteDoc(syncDocRef(c.name, k));
+                    st.last.delete(k);
+                } catch (e) {
+                    allOk = false;
+                    console.warn('[RateMe sync] delete failed:', c.name, e && e.code ? e.code : e);
+                }
+            }
+            if (allOk) st.raw = raw;
+            rememberSyncedIds(c.name);
+        }
+
+        async function syncPushBranding() {
+            if (!syncBranding.ready) return;
+            const raw = localStorage.getItem(KEYS.BRANDING);
+            if (!raw || raw === syncBranding.lastRaw) return;
+            let b = null;
+            try { b = JSON.parse(raw); } catch (_) {}
+            if (!b || typeof b !== 'object') return;
+            const json = await syncPrepareJson(b);
+            if (json === null) {
+                console.warn('[RateMe sync] branding too large to upload, skipped');
+                syncBranding.lastRaw = raw;
+                return;
+            }
+            try {
+                await window.RateMeFirebaseSDK.setDoc(syncBrandingRef(), { json: json, updatedAt: Date.now() });
+                syncBranding.lastRaw = raw;
+            } catch (e) {
+                console.warn('[RateMe sync] branding upload failed:', e && e.code ? e.code : e);
+            }
+        }
+
+        async function syncPushAll() {
+            if (!firebaseDbInstance || !window.RateMeFirebaseSDK) return;
+            if (syncPushing) { syncDirty = true; return; }
+            syncPushing = true;
+            try {
+                do {
+                    syncDirty = false;
+                    for (const c of SYNC_COLLECTIONS) await syncPushCollection(c);
+                    await syncPushBranding();
+                } while (syncDirty);
+            } catch (e) {
+                console.warn('[RateMe sync] push failed', e);
+            } finally {
+                syncPushing = false;
             }
         }
 
         function scheduleFirebaseMirror() {
             if (!firebaseDbInstance || !window.RateMeFirebaseSDK) return;
             if (firebaseSyncTimer) clearTimeout(firebaseSyncTimer);
-            firebaseSyncTimer = setTimeout(async () => {
-                try {
-                    const sdk = window.RateMeFirebaseSDK;
-                    const payload = buildSharedStatePayload();
-                    const sharedDocRef = sdk.doc(firebaseDbInstance, 'rateme_shared_state', 'live_state');
-                    await sdk.setDoc(sharedDocRef, payload, { merge: true });
-                    if (firebaseActiveUid) {
-                        const userDocRef = sdk.doc(firebaseDbInstance, 'rateme_app_data', firebaseActiveUid);
-                        await sdk.setDoc(userDocRef, payload, { merge: true });
-                    }
-                } catch (_) {}
-            }, 300);
+            firebaseSyncTimer = setTimeout(syncPushAll, 300);
         }
 
         window.initRateMeFirebase = async function initRateMeFirebase() {
+            if (firebaseInitStarted) return;
+            const sdk = window.RateMeFirebaseSDK;
+            const cfg = window.RateMeFirebaseConfig || {};
+            if (!sdk || !cfg.apiKey || !cfg.projectId || !cfg.appId) return;
+            firebaseInitStarted = true;
             try {
-                const sdk = window.RateMeFirebaseSDK;
-                const cfg = window.RateMeFirebaseConfig || {};
-                if (!sdk || !cfg.apiKey || !cfg.projectId || !cfg.appId) return;
-
                 firebaseAppInstance = sdk.getApps().length ? sdk.getApp() : sdk.initializeApp(cfg);
                 firebaseAuthInstance = sdk.getAuth(firebaseAppInstance);
-                firebaseDbInstance = sdk.getFirestore(firebaseAppInstance);
-
-                const sharedDocRef = sdk.doc(firebaseDbInstance, 'rateme_shared_state', 'live_state');
-                if (firebaseUnsubscribeShared) {
-                    try { firebaseUnsubscribeShared(); } catch (_) {}
-                }
-                firebaseUnsubscribeShared = sdk.onSnapshot(sharedDocRef, (snap) => {
-                    if (!snap.exists()) return;
-                    const remoteData = snap.data();
-                    const localBranding = getBranding();
-                    const remoteBranding = remoteData.branding || {};
-                    const changed =
-                        JSON.stringify(localBranding) !== JSON.stringify(remoteBranding) ||
-                        (Array.isArray(remoteData.announcements) && JSON.stringify(getAnnouncements()) !== JSON.stringify(remoteData.announcements)) ||
-                        (Array.isArray(remoteData.posts) && JSON.stringify(getPosts()) !== JSON.stringify(remoteData.posts));
-                    if (changed) {
-                        applyRemoteSharedState(remoteData);
-                    }
-                });
-
-                sdk.onAuthStateChanged(firebaseAuthInstance, (user) => {
-                    firebaseActiveUid = user ? user.uid : null;
-                    if (firebaseActiveUid) scheduleFirebaseMirror();
-                });
-
                 try {
-                    const snap = await sdk.getDoc(sharedDocRef);
-                    if (snap.exists()) {
-                        applyRemoteSharedState(snap.data());
-                    } else {
-                        await sdk.setDoc(sharedDocRef, buildSharedStatePayload(), { merge: true });
-                    }
-                } catch (_) {}
+                    firebaseDbInstance = sdk.initializeFirestore
+                        ? sdk.initializeFirestore(firebaseAppInstance, { experimentalAutoDetectLongPolling: true })
+                        : sdk.getFirestore(firebaseAppInstance);
+                } catch (_) {
+                    firebaseDbInstance = sdk.getFirestore(firebaseAppInstance);
+                }
 
-                await sdk.signInAnonymously(firebaseAuthInstance);
-            } catch (_) {
+                try { await sdk.signInAnonymously(firebaseAuthInstance); }
+                catch (e) { console.warn('[RateMe sync] anonymous sign-in failed (enable it in Firebase Authentication):', e && e.code ? e.code : e); }
+
+                const meta = readSyncMeta();
+                SYNC_COLLECTIONS.forEach(c => {
+                    syncState[c.name].known = new Set(meta[c.name] || []);
+                    syncUnsubs.push(sdk.onSnapshot(
+                        sdk.collection(firebaseDbInstance, SYNC_PREFIX + c.name),
+                        snap => { try { syncHandleSnapshot(c, snap); } catch (e) { console.warn('[RateMe sync] apply failed', c.name, e); } },
+                        err => console.warn('[RateMe sync] listen failed:', c.name, err && err.code ? err.code : err)
+                    ));
+                });
+                syncUnsubs.push(sdk.onSnapshot(
+                    syncBrandingRef(),
+                    snap => { try { syncHandleBrandingSnapshot(snap); } catch (e) { console.warn('[RateMe sync] branding apply failed', e); } },
+                    err => console.warn('[RateMe sync] branding listen failed:', err && err.code ? err.code : err)
+                ));
+            } catch (e) {
+                console.warn('[RateMe sync] init failed', e);
+                firebaseInitStarted = false;
                 firebaseDbInstance = null;
             }
         };
